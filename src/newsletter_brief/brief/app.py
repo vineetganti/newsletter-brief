@@ -11,7 +11,7 @@ skip = left out of the digest, good = approved, top learning = approved and forc
 """
 from datetime import datetime
 
-from newsletter_brief.brief.build import DigestItem, buckets, load_items
+from newsletter_brief.brief.build import GOOD_READS, DigestItem, buckets, load_good_reads, load_items
 from newsletter_brief.db.store import Store
 from newsletter_brief.memory.semantic import user_score
 
@@ -34,12 +34,23 @@ def rating_fields(rating: int) -> dict:
 
 
 def save_labels(store: Store, rows: list[dict]) -> int:
-    """rows: {url_key, rating, and optionally not_vendor, publish, tag}. Fields a row does not carry keep their stored value,
-    so hiding a box in the page never wipes what was saved earlier. Returns how many labels were written."""
+    """rows: {url_key, rating, and optionally not_vendor, publish, tag, remove_good_read}. Fields a row does not carry keep
+    their stored value, so hiding a box in the page never wipes what was saved earlier. Returns how many labels were written.
+
+    The shelf follows what you DO, not what is stored: rating an item "top learning" when it was not before puts it on the
+    shelf; lowering a top-learning item takes it off; the Remove box takes it off. Saving an unchanged row never touches the
+    shelf, so a removal made elsewhere (`nb goodreads remove`) is not undone by pressing Save."""
     existing = store.labels()
     for r in rows:
         old = existing.get(r["url_key"], {})
         rating = rating_value(r["rating"])
+        was_top, now_top = bool(old.get("top_learning")), rating == 5
+        if r.get("remove_good_read"):
+            store.set_good_read(r["url_key"], "out", "you")
+        elif now_top and not was_top:
+            store.set_good_read(r["url_key"], "in", "you")
+        elif was_top and not now_top and store.good_read_states().get(r["url_key"], {}).get("state") == "in":
+            store.set_good_read(r["url_key"], "out", "you")
         store.set_label(
             r["url_key"], rating=rating, not_vendor=bool(r.get("not_vendor", old.get("not_vendor", 0))),
             publish=bool(r.get("publish", old.get("publish", 0))), tag=r.get("tag", old.get("tag", "")) or "",
@@ -61,6 +72,8 @@ def build_app(store: Store | None = None, feed: str = "engineering", days: int =
     items = load_items(store, feed, days)
     labels = store.labels()
     groups, _ = buckets(items)
+    shelf = [i for i in load_good_reads(store) if i.decision != "skip"]  # the whole shelf, not just the window
+    groups = ([(GOOD_READS, shelf)] if shelf else []) + [(g, rows) for g, rows in groups if g != GOOD_READS]
     skipped = [i for i in items if i.decision == "skip"]
     ordered = groups + ([(SKIPPED_LABEL, skipped)] if skipped else [])
 
@@ -81,17 +94,22 @@ def build_app(store: Store | None = None, feed: str = "engineering", days: int =
                     comps = [rate, nv]
                     if show_publish_and_tags:
                         comps += [gr.Checkbox(value=it.publish, label="Publish on my site"), gr.Textbox(value=it.tag, label="Tag", max_lines=1)]
+                    if label == GOOD_READS:
+                        comps.append(gr.Checkbox(value=False, label=f"Remove from Good reads (added by {it.good_read_origin or 'you'})"))
                 rows.append((it, comps))
-        per_item = 4 if show_publish_and_tags else 2
         save = gr.Button("Save labels", variant="primary")
         status = gr.Markdown()
 
         def on_save(*values):
-            out = []
-            for (it, _), c in zip(rows, (values[i:i + per_item] for i in range(0, len(values), per_item))):
+            out, pos = [], 0
+            for it, comps in rows:
+                c = values[pos:pos + len(comps)]
+                pos += len(comps)
                 row = {"url_key": it.url_key, "rating": c[0], "not_vendor": c[1]}
                 if show_publish_and_tags:
                     row |= {"publish": c[2], "tag": c[3] or ""}
+                if len(c) > (4 if show_publish_and_tags else 2):  # the Remove box exists only on shelf rows
+                    row["remove_good_read"] = bool(c[-1])
                 out.append(row)
             return f"Saved {save_labels(store, out)} labels at {datetime.now():%H:%M:%S}. Stop this page (Ctrl+C) and start `nb brief` again to see the new order."
 

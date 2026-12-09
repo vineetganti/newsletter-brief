@@ -20,13 +20,19 @@ from newsletter_brief.schemas import Document, TriageItem
 from newsletter_brief.sources.article import ensure_full_text
 from newsletter_brief.sources.registry import Source, by_feed
 from newsletter_brief.sources.rss import FeedEntry, entry_to_document, fetch_entries
+from newsletter_brief.sources.pagepoll import fetch_page_entries
 from newsletter_brief.sources.sitemap import fetch_sitemap_entries
+
+WATCHED = ("sitemap", "page")  # kinds with no feed: pages are named by a sitemap or a listing page, then hash-gated
 from newsletter_brief.summarize.backend import LLMError
 from newsletter_brief.summarize.checks import unverified_numbers
 from newsletter_brief.summarize.extract import triage_document
 
 CONFIDENCE_RANK = {"high": 2, "medium": 1, "low": 0}
 TRANSIENT = {"blocked", "error"}  # retried next run; everything else is a final decision
+DORMANT_DAYS = 90  # a feed whose newest post is older than this is dormant: its old posts rotate through the archive section
+ARCHIVE_SECTION = "archive"
+ARCHIVE_MIN_RELEVANCE = 3  # an old post is only worth resurfacing if the model rates it a good read
 
 
 def url_key(url: str) -> str:
@@ -53,6 +59,8 @@ class Report:
     over_cap: int = 0
     updated: int = 0  # watched pages whose text really changed and were triaged again
     skipped: Counter = field(default_factory=Counter)
+    dormant: list[str] = field(default_factory=list)  # ids of feeds with nothing newer than DORMANT_DAYS
+    archive_picked: list[str] = field(default_factory=list)  # urls resurfaced from dormant feeds this run
     llm_errors: list[tuple[str, str]] = field(default_factory=list)
     items: list[FeedItem] = field(default_factory=list)
     seconds: float = 0.0
@@ -85,11 +93,62 @@ def _page_changed(store: Store, entry: FeedEntry) -> bool:
     return entry.date > datetime.fromisoformat(state["lastmod"])
 
 
+def _archive_picks(dormant: list[tuple[Source, list[FeedEntry]]], *, store: Store, report: Report, feed: str, now: datetime, per_run: int,
+                   tries: int, ensure, triage, log) -> None:
+    """Resurface up to `per_run` old posts from dormant feeds, one source per day in turn (so no blog dominates).
+
+    From each source it takes the newest post not handled yet. A post that is paywalled, unreadable or rated below
+    ARCHIVE_MIN_RELEVANCE is remembered as seen and the next source is tried, at most `tries` posts in all, so a run
+    that finds nothing worth reading costs a bounded number of model calls. Picks are stored in the archive section."""
+    order = sorted(dormant, key=lambda p: p[0].id)
+    start = now.toordinal() % len(order)
+    picked = attempts = 0
+    for k in range(len(order)):
+        if picked >= per_run or attempts >= tries:
+            break
+        src, entries = order[(start + k) % len(order)]
+        pool = sorted((e for e in entries if e.link and not store.seen(url_key(e.link))),
+                      key=lambda e: e.date or datetime.min.replace(tzinfo=timezone.utc), reverse=True)
+        if not pool:
+            continue
+        entry, key = pool[0], url_key(pool[0].link)
+        attempts += 1
+        doc = entry_to_document(src, entry)
+        if doc is None:
+            store.mark_seen(key, src.id, entry.link, entry.title, "skipped:paywalled")
+            continue
+        if not doc.full_text:
+            doc, why = ensure(doc)
+            if doc is None:
+                if why not in TRANSIENT:
+                    store.mark_seen(key, src.id, entry.link, entry.title, f"skipped:{why}")
+                continue
+        try:
+            item = triage(doc)
+        except LLMError as ex:
+            report.llm_errors.append((src.id, str(ex)[:100]))
+            continue
+        if item is None or item.is_promotional or item.relevance < ARCHIVE_MIN_RELEVANCE:
+            report.skipped["archive_not_worth_it"] += 1
+            store.mark_seen(key, src.id, doc.url, doc.title, "skipped:archive_not_worth_it")
+            continue
+        fi = FeedItem(item, src, doc.published, unverified_numbers(doc.body_text, item.summary_2_lines))
+        report.items.append(fi)
+        report.archive_picked.append(doc.url)
+        store.save_item(url_key=key, feed=feed, section=ARCHIVE_SECTION, published=doc.published.isoformat() if doc.published else None,
+                        item=item, unverified=fi.unverified)
+        store.mark_seen(key, src.id, doc.url, doc.title, "triaged")
+        log(f"  [archive] r{item.relevance} {src.id:16} {item.title[:70]}")
+        picked += 1
+
+
 def run_feed(
     feed: str = "engineering", days: int = 3, per_source_cap: int = 5, max_docs: int = 60, *,
+    archive_per_run: int = 1, archive_tries: int = 3,
     refresh: bool = False, store: Store | None = None, sources: list[Source] | None = None, now: datetime | None = None,
     fetch: Callable[[str], list[FeedEntry]] = fetch_entries,
     fetch_sitemap: Callable[[Source, Store, datetime], list[FeedEntry]] = fetch_sitemap_entries,
+    fetch_page: Callable[[Source, Store, datetime], list[FeedEntry]] = fetch_page_entries,
     ensure: Callable[[Document], tuple[Document | None, str]] = ensure_full_text,
     triage: Callable[[Document], TriageItem | None] = triage_document,
     log: Callable[[str], None] = print,
@@ -102,16 +161,23 @@ def run_feed(
     cutoff = now - timedelta(days=days)
 
     candidates: list[tuple[Source, FeedEntry]] = []
-    for src in (sources if sources is not None else [s for s in by_feed(feed, usable_only=True) if s.kind in ("rss", "sitemap")]):
+    dormant: list[tuple[Source, list[FeedEntry]]] = []
+    for src in (sources if sources is not None else [s for s in by_feed(feed, usable_only=True) if s.kind in ("rss", "sitemap", "page")]):
         try:
-            entries = fetch_sitemap(src, store, now) if src.kind == "sitemap" else fetch(src.url)
+            entries = (fetch_sitemap(src, store, now) if src.kind == "sitemap"
+                       else fetch_page(src, store, now) if src.kind == "page" else fetch(src.url))
         except Exception as ex:  # one broken feed must not stop the run
             report.feed_errors.append((src.id, f"{type(ex).__name__}: {str(ex)[:80]}"))
             continue
         report.sources_ok += 1
-        fresh = [e for e in entries if e.link and (e.date is None or e.date >= cutoff)]
+        dated = [e.date for e in entries if e.date]
+        if src.kind == "rss" and dated and max(dated) < now - timedelta(days=DORMANT_DAYS):
+            dormant.append((src, entries))  # decided from the feed itself, so a blog that starts posting again leaves the archive
+            report.dormant.append(src.id)
+            continue
+        fresh =[e for e in entries if e.link and (e.date is None or e.date >= cutoff)]
         report.entries_in_window += len(fresh)
-        if src.kind == "sitemap":
+        if src.kind in WATCHED:
             new = fresh if refresh else [e for e in fresh if _page_changed(store, e)]
         else:
             new = fresh if refresh else [e for e in fresh if not store.seen(url_key(e.link))]  # refresh: re-triage what was seen
@@ -127,7 +193,7 @@ def run_feed(
 
     for i, (src, entry) in enumerate(candidates, 1):
         key = url_key(entry.link)
-        watched = src.kind == "sitemap"
+        watched = src.kind in WATCHED
         lastmod = entry.date.isoformat() if entry.date else None
         doc = entry_to_document(src, entry)
         if doc is None:
@@ -174,6 +240,9 @@ def run_feed(
                         item=item, unverified=fi.unverified)
         store.mark_seen(key, src.id, doc.url, doc.title, "triaged")
         log(f"  [{i}/{len(candidates)}] r{item.relevance} {src.id:16} {item.title[:70]}")
+    if dormant and archive_per_run > 0:
+        _archive_picks(dormant, store=store, report=report, feed=feed, now=now, per_run=archive_per_run, tries=archive_tries,
+                       ensure=ensure, triage=triage, log=log)
     report.seconds = time.time() - t0
     report.usage = _usage_since(usage_offset)
     return report

@@ -58,6 +58,13 @@ They are written down before any result exists so the decision cannot be bent to
 - **A kill switch and an automatic fall-back:** if the rolling gap over your last 20 audit ratings rises above the threshold, the feed returns to manual publishing and tells you.
 - **Retract:** unpublishing an item removes it from the feed on the next run.
 
+### Phase 2 as built (2026-11-13): `nb mode automatic`
+One switch, off by default (`nb mode status`). `nb mode automatic` is refused unless the gates above pass (an empty history fails them); `--force` overrides on purpose. Turning it on does three things together:
+- **The model adds to Good reads** the items with relevance 4 or more, high confidence, a core learning area, not promotional and not skipped. You can remove any of them (`nb brief`, or `nb goodreads remove <key>`); a removal is a veto the model never overrides.
+- **A 24-hour hold** keeps a model-added good read out of the public files until it has been on the shelf a day (the review window proposed above).
+- **7-day retention:** after each `nb daily`, stored items older than 7 days are deleted, except the shelf and anything you rated (the evaluation and the learning examples read those). Seen URLs are kept, so nothing is fetched and triaged twice. `nb purge --dry-run` counts first. Switching back to manual stops this; it does not bring anything back.
+Not built from the list above: the permanent audit sample and the automatic fall-back (kill switch). Until they exist, the veto and the hold are the only brakes.
+
 ## Known weaknesses of the learning approach
 - Ratings are few at first and mostly positive; the examples switch on late and are a weak signal until there are dozens.
 - The model's scale is compressed (most items 3); examples may or may not fix that, and re-triaging changes scores each time (4 of 18 items flipped by a point on an unchanged article in Entry 20), so single measurements are noisy.

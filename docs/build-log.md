@@ -1645,3 +1645,157 @@ Lockheed, RTX and DARPA pages extracted (10,131, 4,100 and 2,110 chars, with tit
 
 ### 27.8 Not done
 No `nb daily` run on the new feed (no model calls were made), so the sitemap sources stay `candidate`; Northrop Grumman not analysed; ISRO, DRDO and HAL need a listing-page poll; Anduril needs a headless browser; the watcher is not applied to earlier no-feed sources (Anthropic, Meta AI, LinkedIn, SEBI), which may have sitemaps; first-run staleness and the exact-hash weakness are untested over time.
+
+## Entry 28 — 2026-11-06 — X Blog blocked, a page-poll adapter for sites with no feed, and four new feeds
+
+### 28.1 What was asked
+Add blog.x.com to the sources, then (after a list of 18 URLs) register the working feeds and build the page-poll adapter.
+
+### 28.2 Findings
+- **X Blog:** Cloudflare challenge (403 "Just a moment") on the page, feed guesses and the sitemap; not evaded. Registered inactive (`x-blog`).
+- **New feeds:** Pragmatic Engineer, Google Quantum AI (`blog.google/.../quantum-computing/rss/`, replacing the dead guess), Space India, Bharat Shakti. NASA blogs advertise the feed we already have.
+- **Anthropic engineering posts now live under `/research/<slug>`**, so the listing at `/engineering` links to `/research/` URLs (checked: `/engineering/<slug>` redirects away or 404s).
+
+### 28.3 Design: the page poller reuses the sitemap pipeline
+Both are "watched" kinds (`WATCHED = ("sitemap", "page")` in `daily.py`): one conditional GET, a list of candidate URLs, each page fetched once, a text hash gating the model call. Only the source of URLs differs.
+- `sources/pagepoll.py`: `extract_article_links` (BeautifulSoup; same host, `include` path prefix, exact path-segment `depth`, query/fragment/trailing slash dropped, the listing itself excluded, deduplicated, page order) and `fetch_page_entries` (conditional GET with a browser-like user agent, 304 means nothing to do, refuses a source with no prefixes).
+- Entries have `date=None`: a listing has no dates, so a page can be new but never "updated". `_page_changed` already handled that case.
+- `Source.depth`: article URLs have a fixed segment count, category and pagination pages do not (LinkedIn articles are 4 segments, categories 3; Notion articles 2, `/blog/topic/x` 3).
+- Registry: `engineering_feeds.json` reads `include` and `depth`; `SCIENCE_PAGES` holds IBM Quantum and BPS Research Digest.
+
+### 28.4 Sources now polled
+Anthropic (24 links live), Meta AI (10), Uber (23), LinkedIn (20), Notion (10), IBM Quantum (16), BPS (6). All `candidate` until a live run proves the pages extract.
+
+### 28.5 Not done
+imec (listing is JavaScript, no article links in the HTML), ISRO and HAL (flat or static pages, no clean article pattern), TSMC (the URL given is one 2021 article, not an index), ASML investor (403), DRDO (timeout). No `nb daily` run, so no model calls were made. Uber and Anthropic section pages (e.g. `/research/team`) match the patterns and will be dropped as too short.
+Tests: 95 passing (`tests/test_pagepoll.py` new; one registry assertion updated because Anthropic and Uber are now usable).
+
+### 28.6 Follow-up, 2026-11-11: TSMC and Space.com
+Space.com has a feed (`https://www.space.com/feeds.xml`, 50 entries): added to the science feed (topic space). TSMC's press room has no feed (`/rss` 404), so it is page-polled: `https://pr.tsmc.com/english/latest-news`, articles at `/english/news/<number>` (depth 3, 11 links live). This replaces the single 2021 article URL given earlier. Both `verified`/`candidate` as noted in the registry; no `nb daily` run yet.
+
+## Entry 29 — 2026-11-12 — Indian scale-engineering sources (new `india` section)
+
+### 29.1 What was asked
+Add blog.hotstar.com and find more Indian product companies with engineering blogs at very high request volume (Swiggy, Zomato, Zepto, Cult.fit, Rapido, Ola, Flipkart, NPCI/UPI and similar).
+
+### 29.2 Findings (one request per feed, parsed with `parse_feed`, 2026-11-12)
+- **Active feeds (9):** JioHotstar (`blog.hotstar.com/feed`, which is the Medium `hotstar` publication), Swiggy Bytes, Flipkart Tech, Razorpay, Myntra, Groww, CRED, Rapido Labs, PhonePe (`tech.phonepe.com/rss.xml`, summaries only so the article page is fetched).
+- **Page polls (2, `candidate`):** Cult.fit (`/posts/<slug>`, depth 2, 11 links) and Paytm (`/blog/engineering/<slug>`, depth 3, 10 links); both have no feed.
+- **Recorded inactive (stale or not engineering):** Zomato (last post 2021), Meesho (2023), Dream11 (Feb 2025, worth re-checking since it has the IPL traffic spikes), Zerodha (Mar 2024, titles only), MakeMyTrip (Nov 2024), Dunzo (defunct), Zeta (2023), Ola (cashback marketing posts, no engineering blog exists).
+- **No feed, not ingestible:** NPCI (403 on the site and robots.txt, not evaded; it publishes statistics, not engineering writing) and Zepto (Medium feed empty, blog hosts answer 403 or an empty 202; their tech posts are only shared on LinkedIn).
+- Not found at guessed addresses: ShareChat, ixigo, BookMyShow, Urban Company, Delhivery, PharmEasy, Nykaa (empty feed), Juspay (feed address returns HTML).
+
+### 29.3 Changes
+`engineering_feeds.json` (+21 entries), new section `india` ("Indian scale engineering") in `ENGINEERING_SECTIONS`. 95 tests still pass. No `nb daily` run, so no model calls were made.
+
+### 29.4 Not done
+Zepto and NPCI have no readable source. Candidates worth a later look: ShareChat, BookMyShow, Urban Company, Juspay (need correct blog addresses).
+
+## Entry 30 — 2026-11-13 — 15 more Indian sources, and an archive rotation for dormant blogs
+
+### 30.1 What was asked
+Add 15 given URLs (Dream11, Meesho, Zomato, Zerodha, MakeMyTrip, Zeta, NPCI, Zepto, ShareChat, ixigo, Urban Company, Delhivery, PharmEasy, Juspay). For blogs silent for 90 days, put one old article on the feed, rotating through them, in a separate section with a limited number per run.
+
+### 30.2 Probe results (one request per URL, 2026-11-13)
+- **Feeds found:** Zepto `blog.zepto.com/feed` (Medium-hosted, 6 posts in 90 days, so active; my earlier "no feed" for Zepto was wrong because I had guessed medium.com/zepto), ixigo, Urban Company (`medium.com/feed/uc-engineering`), PharmEasy (`medium.com/feed/pharmeasy-technology-blog`). `blog.dream11engineering.com/feed` and `tech.makemytrip.com/feed` are the Medium feeds already registered; both homepages answer 403 to scripts.
+- **Page polls:** Zomato technology category (21 links, active again: Flink, Gavel AI eval), Juspay engineering (11 links). Cult.fit and Paytm from entry 29 re-checked (11 and 10).
+- **Registered inactive on purpose:** `tech.dream11.in/blog` (mixes 2019-2021 date-prefixed slugs with new posts and has no dates, so polling would backfill old posts as new) and Delhivery (logistics business content, no technology tag with articles).
+- **Not ingestible:** Meesho's page and ShareChat (JavaScript-rendered, no article links in the served HTML), NPCI `/blogs` (403 again, not evaded). Zeta's page lists the same 2017-2023 posts as its feed.
+
+### 30.3 Design: dormancy decided at run time
+No new source flag. In `run_feed`, an `rss` source whose newest dated entry is older than `DORMANT_DAYS` (90) goes into a dormant list instead of the normal path; a blog that posts again leaves the archive by itself. After the normal run, `_archive_picks` takes the newest unseen post from one dormant source (sources in id order, starting at `date.toordinal() % n`, so a different blog each day), triages it, and keeps it only if relevance is at least 3 and it is not promotional; otherwise it is marked seen and the next source is tried, at most 3 attempts. `--archive N` (default 1, 0 turns it off).
+- Archive items are stored with section `archive` and shown as "From the archive: older reads from dormant blogs", last among the engineering sections.
+- `Store.items` windows an archive item by when it was picked, not when it was written (a 2021 post would otherwise vanish from a 3-day digest at once); the original date is still shown, with its year.
+- The Top picks and Breakthroughs buckets skip archive items, so they stay segregated, unless the user labels one "top learning".
+- Dormant today (live check, no model calls): Flipkart, Rapido, Zomato (Medium), Meesho, Dream11, Zerodha, MakeMyTrip, Dunzo, Zeta, ixigo, Urban Company, PharmEasy: 12 blogs, 121 posts in the pool.
+
+### 30.4 Not done
+No `nb daily` run, so no archive pick has been through the real model; page sources have no dates so they never join the archive; Slack (last post July, inactive) and the other inactive big-tech feeds are not in the rotation unless set active; running `nb daily` twice in one day adds a second archive pick (no per-day guard).
+Tests: 100 passing (5 new in `tests/test_daily.py`; two of my first drafts were wrong, a post outside the window and the registry id shown instead of a test name).
+
+## Entry 31 — 2026-11-13 — Good reads shelf, automatic mode with 7-day retention, signed public files
+
+### 31.1 What was asked
+The daily feed keeps growing: move the top-learning posts into a separate "Good reads" section. It must keep working when manual rating stops (you still choose, the model helps) and be tamper-proof once the portfolio's second-brain page shows it. Added after the first plan was shown: once rating stops, the daily feed must not store articles older than 7 days. Decisions (asked, not assumed): curation stays local and the site only reads a published snapshot; the model adds and you can remove; the public page shows Good reads plus the curated daily list; Good reads is a permanent shelf. Plan: `C:\Users\vinee\.claude\plans\the-nb-daily-feed-replicated-church.md`.
+
+### 31.2 What was built
+- **Store:** tables `good_reads` (state in/out, origin you/model, added_at) and `settings`; `set_good_read` (a removal is a sticky veto, "you" is never downgraded to "model"), `good_reads()` with no date window, `purge_items(days, dry_run)`.
+- **`brief/goodreads.py`:** `is_candidate` (relevance 4+, high confidence, core category, not promotional, not skipped), `sync_good_reads` (never touches an item already on the table, so a veto holds), `set_mode` (automatic needs all `nb eval` gates, an empty history fails, `--force` overrides), `finish_daily_run` (shelf sync, then purge in automatic mode). Called from `nb daily` in `cli.py`, not inside `run_feed`, so `run_feed` stayed unchanged.
+- **Digest:** "Good reads" is the first bucket, so an article is still listed once. Curator: the whole shelf at the top with a Remove box; rating "top learning" adds, lowering it removes, and saving an unchanged row never touches the shelf.
+- **Publishing:** `good-reads.json/.xml` beside the daily files; a good read is excluded from the daily list; model-added items are held 24 hours; each JSON has `_schema`, `_generated_at`, `_count`; `nb publish` warns if the count more than halves. `publish/sign.py`: Ed25519 detached signatures, `nb keys init` (refuses to overwrite), all four files signed by `nb publish` when a key exists, with a warning when not.
+- **CLI:** `nb goodreads list|add|remove`, `nb mode status|manual|automatic [--force]`, `nb purge [--dry-run] [--days]`, `nb keys init`. `cryptography` added to `pyproject.toml`.
+- **Docs:** `docs/second-brain-contract.md` (new), `docs/learning-loop.md` and `docs/website-feed.md` updated.
+
+### 31.3 What was checked
+- 113 tests pass (13 new in `tests/test_goodreads.py`): sources of additions, the strict bar, a sticky veto across re-triage and a plain Save, retention rules (8 days deleted, 6 kept, shelf and rated kept, seen-set untouched, manual mode deletes nothing), the 24-hour hold, once-only across both public lists, no private field in the output, signature good/one byte changed/other key/swapped file/unsigned.
+- On a **copy** of the real database (`DB_PATH`), not the original: `nb mode automatic` refused (mean gap, precision and recall gates not met); `nb purge --dry-run` counted 2, which matched an independent SQL count of 2; syncing put 14 of the existing top-learning labels on the shelf; `nb publish` wrote and signed four files, and every signature verified, then failed after one byte was altered; a real Save through a running Gradio server (via `gradio_client`, 596 inputs) saved 291 labels, and the Remove tick on one shelf item took it off the shelf and recorded a veto while the other 13 stayed.
+
+### 31.4 Mistakes along the way
+- My first long shell command used a nested heredoc and failed to parse; nothing had been written, so I redid it with the file tools.
+- The signing helpers bound the key folder at import time, so a test could not redirect it. Changed to resolve it at call time.
+- My smoke-test script's output redirect did not take effect (`_publish` imports `ROOT` when it runs), so the first run wrote test files into the real `data/out/public`. I checked every file there was mine (all stamped by that run, signed with a throwaway key, built from the copy), deleted them, and redid the run with the redirect patched. No real signing key was created: `data/keys` does not exist yet.
+
+### 31.5 Not done
+- **Nothing was run on the real database or with the model.** Mode is `manual` (the default); the first real `nb daily` will put your existing top-learning picks on the shelf. Run `nb keys init` yourself when you want to publish (and back up `private.pem`).
+- No upload, no `my-portfolio` page (contract only). The audit sample and the automatic fall-back from the learning-loop plan are not built.
+- A Windows file-permission lock-down of `private.pem` is not done; it relies on `data/` staying out of git and out of backups that others can read.
+- `nb mode automatic` deletes stored summaries for real. `--dry-run` first.
+
+## Entry 32 — 2026-11-13 — Merge into my-portfolio (monorepo) and a beta build of the Second brain page
+
+### 32.1 What was asked
+Plan the merge of this codebase into `github.com/vineetganti/my-portfolio`, keep manual rating going, and publish the feature as a beta in production so quality can be checked on real traffic. Decisions (asked, not assumed): **monorepo** (the Python code moves into my-portfolio), **live in production labelled Beta with a kill switch**, and `/reads` is **merged into a new second-brain page**. Plan: `C:\Users\vinee\.claude\plans\the-nb-daily-feed-replicated-church.md`.
+
+### 32.2 What was found in my-portfolio (read-only survey)
+Next.js 16.4.3 with `cacheComponents`, Vercel, a **public** GitHub repo, an `AGENTS.md` that says to read the bundled docs first (done for `'use cache'` and `cacheLife`), an existing placeholder `/reads` page, a notes RSS route to mirror, and `@vercel/blob` already in use for audio. The main checkout had an uncommitted edit that was not ours, so all work is in a separate **git worktree** `my-portfolio-second-brain` on branch `feat/second-brain-beta`, branched from `main` (`8f96c5c`). Nothing is committed or pushed.
+
+### 32.3 Because the repo is public (Phase 0)
+- Root `.gitignore` hardened; `scripts/check-public-safety.mjs` fails on a tracked database, token, key, `.env` or personal path (and on secret-shaped content). It also flagged one existing blog line, a generic `/home/user/` shell example, so placeholder users are exempt.
+- **Import by copying files, not history.** Excluded: `.env`, `credentials.json`, `token.json`, `data/`, `.venv/`, `.claude/`, `.vscode/`, the tracked `*.egg-info`, and this build log (1,742 lines of raw session log; it stays here until reviewed). 93 files copied into `second-brain/`.
+- One personal path scrubbed (`docs/learning-loop.md`). **Deviation from the plan:** the sender addresses in `allowlist.py` and the registry are public newsletter-publisher addresses (no account or personal data), so they were NOT moved to an ignored file; that would have broken the default allowlist for no privacy gain.
+
+### 32.4 What was built
+- **Pipeline (`second-brain/`):** route renamed `/reading` to `/second-brain`; signed `status.json` kill switch and `nb publish --pause --note`; `sign.verify_bytes`; publication history (`published` table) and `last_publish_at`; **`nb health`** (live signatures, freshness, live items equal what the database says is public, leak scan, link check, rendered-page check, plus a scorecard with a retraction rate; writes `data/out/health-<date>.md`; exit 1 on FAIL).
+- **Site:** `src/lib/secondBrainCore.mjs` (signature + validation; one copy shared by the site, the upload script and the tests, instead of the two implementations the plan assumed), `src/lib/secondBrain.ts` (fetch `current/` then `previous/`, `'use cache'` for 15 minutes, fail closed), `/second-brain` page (Beta chip, noindex, Good reads and Daily sections, hand-picked `content/reads.json` entries kept, report link), `/second-brain/feed.xml` (RSS built from validated data), nav item with a Beta chip, `/reads` redirects (307). `src/app/reads/page.tsx` removed.
+- **Upload:** `scripts/upload-second-brain.mjs` verifies all five files first and refuses on any failure, copies live to `previous/`, uploads `status.json` last; `--dry-run` supported.
+- **CI** (`.github/workflows/ci.yml`): safety, site (lint, tests, tsc, build), pipeline (pytest).
+- **Docs:** `second-brain/README.md`, `second-brain/docs/second-brain-contract.md` (rewritten for what was built), root README.
+
+### 32.5 What was checked
+- 137 Python tests pass from the new location (113 earlier + 24 new: status/kill switch, health, `nb publish`/`--pause`/`nb health` through `cli.main()`); 13 Node tests pass, including a **cross-language vector** written and signed by the Python publisher with a throwaway key whose private half was deleted; `tsc` and `eslint` clean; `next build` passes with and without the `SECOND_BRAIN_*` variables; safety check passes on 701 tracked files.
+- **Local end-to-end** (a throwaway static server standing in for Blob, real `next dev`): 25 checks across 7 scenarios passed: valid snapshot, current/ tampered with previous/ good (falls back, logs `verify-failed`), both tampered (no unverified item rendered, RSS 503), status tampered (fails closed), paused, not configured, `SECOND_BRAIN_ENABLED=false` (404, nav hidden). A **production** build and `next start` also passed (prerendered page has the verified items; RSS and redirect work).
+- `--dry-run` upload: good fixture verified all five files; a tampered copy was refused; a real run without a token refused before any network call.
+
+### 32.6 Mistakes along the way
+- The first safety script had a Windows-path pattern that never matched: the shell collapsed `\` to `\` when I wrote the file. A planted-file test caught it (and my first planted test was itself mangled by the shell); fixed with the Edit tool.
+- Without `PYTHONPATH=src`, Python imported the OLD repo's editable install, so a test run would have silently tested old code. Found by printing `newsletter_brief.__file__`.
+- The cross-language test caught a real mismatch at once: my validator rejected the pipeline's own id format (`source:hash` contains a colon). Fixed, with a regression case.
+- Two harness bugs of mine (a Windows slash mismatch, and `execSync` blocking the event loop that served the fake storage) produced false FAILs; in both the site failed closed as designed, which is how I knew the site was not the problem.
+- A Python class body cannot read a same-named enclosing local (`store`); the health test fixture was rewritten.
+
+### 32.7 Deviations and honest limits
+- Max age is **30 days** (hard reject) with a notice after 7, not 7 as planned: with manual publishing, a week away would otherwise take the page dark.
+- If the snapshot host is unreachable **during a build**, the page says "Temporarily unavailable" until the 15-minute revalidation.
+- **Not done / not verified:** no real key exists, no real publish or upload (your Blob token and the production store were not used), no Vercel preview or production deploy, no commit or push; GitHub push protection is yours to turn on; CI has never run (written for Linux and Python 3.12, tested here on Windows and 3.14); `nb health`'s network paths (`http_fetch`, link checker) were only run against fakes; the old repo and this folder are now two copies of the pipeline, and new work belongs in `my-portfolio/second-brain`.
+- Claude's project memory is keyed to the folder, so a session started in `my-portfolio` does not see the old notes.
+
+## Entry 33 — 2026-11-13 — CI's first run caught a line-ending bug in the signed fixtures
+
+### 33.1 What happened
+The first CI run on the PR failed 3 of the 13 JS tests: the three that verify files **signed by the Python publisher** ("signature does not verify"). The same tests had passed on Windows, including a fresh `next build`, the local end-to-end and the production-mode run. The other 10 tests (which sign their own files inside Node) passed on CI.
+
+### 33.2 Cause
+On Windows, Python's `Path.write_text` turns every `\n` into `\r\n`. The publisher wrote the files with CRLF, `sign_file` signed those exact bytes, and the fixture was committed. Git (`core.autocrlf=true` here) stored the blobs normalised to LF (`git ls-files --eol` showed `i/lf w/crlf`), so the Linux runner checked out LF files whose signatures covered CRLF bytes. Nothing was wrong with the signature code: a signature covers exact bytes, and the bytes changed in transit. It was invisible locally because the working copy still had the CRLF bytes.
+
+### 33.3 Fix (and how it was checked)
+- **At the source:** every signed or signing file is now written with `newline="\n"` (`publish/feed.py` via one `write` helper, `publish/sign.py` for `.sig` and `public.raw.b64`), so the published bytes are identical on every OS. This also matters for real use: `nb publish` on Windows used to produce CRLF files.
+- **In git:** a root `.gitattributes` marks `scripts/fixtures/second-brain/**` as `-text`, so git never rewrites them. The fixture was regenerated with the corrected publisher (a new throwaway key).
+- **Regression test** `test_signed_files_use_unix_line_endings_on_every_os`: no carriage return in any published file or signature. It **fails without the fix and passes with it**.
+- **Reproduced CI's view:** exporting the index to a fresh folder (`git checkout-index`) and running the JS tests there passes 13/13 with 0 CRLF pairs. 138 Python tests, safety check, `tsc` and lint all pass.
+
+### 33.4 Mistakes while fixing it
+- My first "does the test fail without the fix?" experiment used `sed`, and the test passed, which looked like a sensitivity problem. The real cause: this environment collapses `\` to `\` in shell commands (the same thing that broke the safety script in entry 32.6), so `sed` never changed the file. Redone from a script file, the test failed without the fix, as it should.
+- Lesson: a test of a test needs its own check that the mutation actually happened.
+
+### 33.5 Still true
+CI's other two jobs had not reported at the time of writing, so the Linux/Python 3.12 pipeline job is still untested here. The fix is staged in the worktree and not committed or pushed.

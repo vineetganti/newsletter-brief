@@ -3,6 +3,7 @@ import json
 import sqlite3
 import threading
 import time
+from datetime import datetime, timedelta
 from pathlib import Path
 
 from newsletter_brief.config import settings
@@ -22,7 +23,14 @@ CREATE TABLE IF NOT EXISTS page_state (
     url_key TEXT PRIMARY KEY, lastmod TEXT, text_hash TEXT, checked_at TEXT);
 CREATE TABLE IF NOT EXISTS http_validators (
     url TEXT PRIMARY KEY, etag TEXT, last_modified TEXT);
+CREATE TABLE IF NOT EXISTS good_reads (
+    url_key TEXT PRIMARY KEY, state TEXT, origin TEXT, added_at TEXT, decided_at TEXT);
+CREATE TABLE IF NOT EXISTS settings (
+    key TEXT PRIMARY KEY, value TEXT);
 """
+TIME_FORMAT = "%Y-%m-%dT%H:%M:%S"  # local time, as written by every table here
+ITEM_COLUMNS = ("url_key, doc_id, source_id, section, title, url, published, relevance, type, summary, why, topics, confidence,"
+                " is_promotional, unverified_numbers, breakthrough, open_source, highlight_note, category")
 NEW_COLUMNS = {"breakthrough": "INTEGER DEFAULT 0", "open_source": "INTEGER DEFAULT 0", "highlight_note": "TEXT DEFAULT ''", "category": "TEXT DEFAULT ''"}
 
 
@@ -89,10 +97,12 @@ class Store:
         self.db.commit()
 
     def items(self, feed: str, since_iso: str) -> list[dict]:
-        """Stored items for a feed whose date (published, else triaged) is on or after `since_iso`."""
+        """Stored items for a feed whose date (published, else triaged) is on or after `since_iso`.
+        An archive item (an old post resurfaced from a dormant blog) is dated by when it was picked, not when it was written,
+        so it stays in the digest for the window like any new item; `published` is still returned for display."""
+        shown = "CASE WHEN section = 'archive' THEN triaged_at ELSE COALESCE(published, triaged_at) END"
         cur = self.db.execute(
-            "SELECT url_key, doc_id, source_id, section, title, url, published, relevance, type, summary, why, topics, confidence,"
-            " is_promotional, unverified_numbers, breakthrough, open_source, highlight_note, category FROM items WHERE feed = ? AND COALESCE(published, triaged_at) >= ? ORDER BY COALESCE(published, triaged_at)",
+            f"SELECT {ITEM_COLUMNS} FROM items WHERE feed = ? AND {shown} >= ? ORDER BY {shown}",
             (feed, since_iso),
         )
         cols = [c[0] for c in cur.description]
@@ -119,3 +129,58 @@ class Store:
         cur = self.db.execute("SELECT url_key, decision, top_learning, not_vendor, publish, tag, note, origin, rating FROM labels")
         cols = [c[0] for c in cur.description]
         return {row[0]: dict(zip(cols, row)) for row in cur.fetchall()}
+
+    # --- settings -------------------------------------------------------------------------------------------------
+    def get_setting(self, key: str, default: str = "") -> str:
+        row = self.db.execute("SELECT value FROM settings WHERE key = ?", (key,)).fetchone()
+        return row[0] if row else default
+
+    def set_setting(self, key: str, value: str) -> None:
+        with self._lock:
+            self.db.execute("INSERT OR REPLACE INTO settings VALUES (?, ?)", (key, value))
+            self.db.commit()
+
+    # --- good reads: the shelf. 'in' = on the shelf, 'out' = removed by the user (a veto the model never overrides) --------
+    def set_good_read(self, url_key: str, state: str, origin: str) -> None:
+        """Put an article on the shelf ('in') or veto it ('out'). Re-adding an item already 'in' keeps its added_at, and
+        origin 'you' is never downgraded to 'model'."""
+        if state not in ("in", "out") or origin not in ("you", "model"):
+            raise ValueError(f"state must be 'in' or 'out' and origin 'you' or 'model', got {state!r}, {origin!r}")
+        now = time.strftime(TIME_FORMAT)
+        with self._lock:
+            old = self.good_read_states().get(url_key)
+            added = old["added_at"] if old and old["state"] == "in" and state == "in" else now
+            if old and old["state"] == "in" and state == "in" and old["origin"] == "you":
+                origin = "you"
+            self.db.execute("INSERT OR REPLACE INTO good_reads VALUES (?, ?, ?, ?, ?)", (url_key, state, origin, added, now))
+            self.db.commit()
+
+    def good_read_states(self) -> dict[str, dict]:
+        cur = self.db.execute("SELECT url_key, state, origin, added_at, decided_at FROM good_reads")
+        cols = [c[0] for c in cur.description]
+        return {row[0]: dict(zip(cols, row)) for row in cur.fetchall()}
+
+    def good_reads(self) -> list[dict]:
+        """The whole shelf, newest first, with no date window (a good read stays however old it is)."""
+        cols = ", ".join(f"i.{c.strip()}" for c in ITEM_COLUMNS.split(","))
+        cur = self.db.execute(
+            f"SELECT {cols}, g.origin AS gr_origin, g.added_at AS gr_added FROM good_reads g JOIN items i ON i.url_key = g.url_key"
+            " WHERE g.state = 'in' ORDER BY g.added_at DESC")
+        names = [c[0] for c in cur.description]
+        return [dict(zip(names, row)) for row in cur.fetchall()]
+
+    # --- retention ------------------------------------------------------------------------------------------------
+    def purge_items(self, days: int = 7, now: datetime | None = None, dry_run: bool = False) -> int:
+        """Delete stored items older than `days` (by when they were stored), except those on the shelf and those the user
+        labelled: the evaluation and the learning examples read the user's rated items from this table. Returns how many.
+        seen_documents is untouched, so a purged article is never fetched and triaged again."""
+        ref = (now or datetime.now().astimezone()).astimezone()
+        cutoff = (ref - timedelta(days=days)).strftime(TIME_FORMAT)
+        where = ("triaged_at < ? AND url_key NOT IN (SELECT url_key FROM labels)"
+                 " AND url_key NOT IN (SELECT url_key FROM good_reads WHERE state = 'in')")
+        with self._lock:
+            n = self.db.execute(f"SELECT COUNT(*) FROM items WHERE {where}", (cutoff,)).fetchone()[0]
+            if n and not dry_run:
+                self.db.execute(f"DELETE FROM items WHERE {where}", (cutoff,))
+                self.db.commit()
+        return n

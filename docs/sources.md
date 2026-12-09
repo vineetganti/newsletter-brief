@@ -156,7 +156,7 @@ Usable and active, with entries in the last 30 days (full = the whole article is
 | Infrastructure and developer platforms | Cloudflare (20, full), GitHub Engineering (4, full), Stripe (7, summary), Vercel (114, summary; changelog firehose), Databricks (10, summary), Datadog (1, summary), Discord (3, summary), Shopify (4, summary) |
 | Product and startup engineering | Figma (19, summary) |
 
-Dormant (no entry in 30 days): Dropbox, Slack, Lyft, Instacart. No usable feed: Anthropic, Meta AI and LinkedIn (HTML pages exist, need a page-poll adapter), Uber (404), DoorDash (403), Notion (404).
+Dormant (no entry in 30 days): Dropbox, Slack, Lyft, Instacart. No feed but polled as pages (`kind="page"`, sources/pagepoll.py, added 2026-11-06): Anthropic, Meta AI, LinkedIn, Uber, Notion. The Pragmatic Engineer feed was added. Not usable: DoorDash (403), X Blog (blog.x.com/en: Cloudflare challenge on every URL incl. sitemap, not evaded; registered inactive).
 
 Volume: about 14 entries a day from the active feeds, about 10 a day without the Vercel changelog. Feeds that return exactly 10 recent entries are capped by their window, so those counts are lower bounds.
 
@@ -218,7 +218,7 @@ One request per feed, honest User-Agent, no captcha bypass. Registered under the
 | **Email link trackers (TLDR, NYT, Economic Times)** | Needed unwrapping; a malformed redirect crashed the resolver once; NYT hopped through a second tracker; 953 links stayed opaque after the offline unwrap. | Fixed; some TLDR links stay unresolved by design |
 | **Netflix and other custom-domain Medium posts** | A `?source=rss-...` suffix made duplicates look distinct. | Fixed (Entry 17) |
 | **CPPP, GeM, Google Patents, India Patent Office** | JavaScript shells or captchas: no data without bypassing protections. | Not ingestible |
-| **Anthropic, Meta AI, LinkedIn** | No feed (404); need a page-poll adapter. Uber 404, DoorDash 403, Notion 404. | Not built |
+| **Anthropic, Meta AI, LinkedIn, Uber, Notion** | No feed; read by the page poller (listing page, include prefixes, exact URL depth). DoorDash 403. | Built, `candidate` until a live `nb daily` run |
 | **JPL, APOD, Webb, Hubble, ASML, imec, SPIE, BPS, APA, IBM Quantum, Google Quantum AI, MIT OCW** | No usable feed at the addresses tried (403, 404 or HTML). Several addresses were guesses, so a real feed may exist. | New, listed above |
 | **Nature journals, SpaceNews** | Feed gives only an abstract and the article page is often paywalled, so the paywall rule will skip much of it. | Not measured per item |
 
@@ -272,6 +272,6 @@ Feed name `aerospace-defence` (`nb daily --feed aerospace-defence`). Registry: `
 ## Limits (not hidden)
 - **First run can surface old pages.** A sitemap cannot tell "published today" from "re-saved today": DARPA's recently touched page was a 2025 article. The first run per source may show a few of these; after that, only real text changes.
 - The hash is exact: a page with a changing widget (date, counter) that survives text extraction would look updated every day. Not seen yet; not measured over time.
-- Pages without a `lastmod` are never picked up once seen; sites without a sitemap need a listing-page poll (not built).
+- Pages without a `lastmod` are never picked up once seen; sites without a sitemap use the listing-page poll (`kind="page"`), which is new-only because a listing carries no dates.
 - Saab's `/newsroom/` also includes press kits and archive pages; relevance triage has to handle that.
 - The model used for triage and polish is now **sonnet** (roughly 20 times Haiku's price per token, see build log Entry 26.6). Items already stored were scored by haiku, so the model's scores before and after 2026-11-03 are not directly comparable; avoid `nb daily --refresh` and read `nb eval` with that in mind.

@@ -182,3 +182,62 @@ def test_same_story_is_caught_across_sources_even_with_different_titles_and_urls
     d = make_item(doc_id="d", url="https://huggingface.co/blog/nemotron-halloween", title="Different words", summary="Unrelated text about kernels.")
     assert same_story(a, b) and not same_story(a, c) and not same_story(b, c)
     assert same_story(a, d)  # same host and same final slug under a different path
+
+
+# --- archive: old posts from blogs silent for 90+ days -------------------------------------------------------------
+OLD = Source("old", "Old Blog", "engineering", "rss", "https://old.dev/feed", section="india")
+OLD2 = Source("old2", "Older Blog", "engineering", "rss", "https://old2.dev/feed", section="india")
+
+
+def archive_run(tmp_path, feeds, now=NOW, store=None, **kw):
+    store = store or Store(tmp_path / "t.sqlite")
+    base = dict(store=store, sources=[A, OLD, OLD2], now=now, fetch=lambda u: feeds[u], log=lambda m: None, triage=fake_triage())
+    return run_feed(**{**base, **kw}), store
+
+
+def test_a_blog_silent_for_90_days_resurfaces_one_old_post_per_run(tmp_path):
+    feeds = {A.url: [entry("p1")],
+             OLD.url: [entry("o1", 200, host="old.dev"), entry("o2", 300, host="old.dev")],
+             OLD2.url: [entry("q1", 100, host="old2.dev")]}
+    rep, store = archive_run(tmp_path, feeds)
+    assert sorted(rep.dormant) == ["old", "old2"]
+    assert len(rep.archive_picked) == 1  # limited: one per run, not one per dormant blog
+    assert len(rep.items) == 2  # the fresh post plus the single archive pick
+    picked = [r for r in store.items("engineering", "2000-01-01") if r["section"] == "archive"]
+    assert len(picked) == 1 and picked[0]["published"] is not None  # keeps the original date for display
+
+
+def test_archive_rotates_across_blogs_by_day_and_never_repeats_a_post(tmp_path):
+    feeds = {A.url: [], OLD.url: [entry("o1", 200, host="old.dev"), entry("o2", 300, host="old.dev")],
+             OLD2.url: [entry("q1", 100, host="old2.dev")]}
+    store = Store(tmp_path / "t.sqlite")
+    sources_seen = []
+    for day in range(4):
+        rep, _ = archive_run(tmp_path, feeds, now=NOW + timedelta(days=day), store=store)
+        sources_seen += [f.source.id for f in rep.items]
+    assert sources_seen.count("old") == 2 and sources_seen.count("old2") == 1  # three posts exist, each used once
+    assert len(set(sources_seen)) == 2 and len(sources_seen) == 3  # day 4: pool empty, nothing repeated
+
+
+def test_an_old_post_the_model_rates_low_is_remembered_and_the_next_source_is_tried(tmp_path):
+    feeds = {A.url: [], OLD.url: [entry("o1", 200, host="old.dev")], OLD2.url: [entry("q1", 100, host="old2.dev")]}
+    rep, store = archive_run(tmp_path, feeds, triage=fake_triage({"o1": 2, "q1": 2}), archive_tries=3)
+    assert rep.archive_picked == [] and rep.skipped["archive_not_worth_it"] == 2  # tries are bounded by the number of sources here
+    assert store.seen(url_key("https://old.dev/o1")) and store.seen(url_key("https://old2.dev/q1"))  # not re-triaged tomorrow
+
+
+def test_archive_can_be_turned_off_and_a_revived_blog_is_not_archived(tmp_path):
+    feeds = {A.url: [], OLD.url: [entry("o1", 200, host="old.dev")], OLD2.url: [entry("q1", 2, host="old2.dev")]}
+    rep, _ = archive_run(tmp_path, feeds, archive_per_run=0)
+    assert rep.archive_picked == [] and rep.dormant == ["old"]  # old2 posted 2 days ago: a normal source again
+    assert [f.source.id for f in rep.items] == ["old2"]
+
+
+def test_archive_pick_has_its_own_section_stays_in_the_window_and_is_not_a_top_pick(tmp_path):
+    feeds = {A.url: [], OLD.url: [entry("o1", 400, host="old.dev")], OLD2.url: []}
+    rep, store = archive_run(tmp_path, feeds, triage=fake_triage({"o1": 5}))
+    items = load_items(store, "engineering", 3, datetime.now(timezone.utc))  # a 3 day window, though the post is 400 days old
+    assert len(items) == 1 and items[0].section == "archive"
+    md = render_markdown(items, rep, 3, NOW)
+    assert "From the archive" in md and "Top picks" not in md  # the model's category must not pull it out of the archive section
+    assert "(old, Sep 2025" in md and str((NOW - timedelta(days=400)).year) in md  # the year is shown for an old post

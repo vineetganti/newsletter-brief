@@ -2,6 +2,8 @@
 
 Status 2026-11-02: the data side exists (`nb brief`, `nb publish`). The website side is **designed, not built**, and nothing has been uploaded anywhere.
 
+Update 2026-11-13: `nb publish` now also writes a Good reads shelf and signs every file; the contract the website must follow is in [second-brain-contract.md](second-brain-contract.md).
+
 ## Two surfaces, kept apart
 
 | | Private curator | Public reader |

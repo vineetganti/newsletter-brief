@@ -47,8 +47,13 @@ def _daily(args: argparse.Namespace) -> None:
     from newsletter_brief.memory.semantic import describe_learning, make_triage
 
     print(describe_learning(store))
-    report = run_feed(args.feed, days=args.days, per_source_cap=args.cap, max_docs=args.max_docs, refresh=args.refresh, store=store,
+    report = run_feed(args.feed, days=args.days, per_source_cap=args.cap, max_docs=args.max_docs, archive_per_run=args.archive, refresh=args.refresh, store=store,
                       triage=make_triage(store))
+    from newsletter_brief.brief.goodreads import finish_daily_run
+
+    after = finish_daily_run(store, args.feed)  # update the shelf; in automatic mode also delete what is past retention
+    print(f"good reads added: {after['added']['you']} from your ratings, {after['added']['model']} by the model"
+          + (f" | purged {after['purged']} items older than the retention window" if after["purged"] else ""))
     items = load_items(store, args.feed, args.days)  # the digest is a view over everything stored in the window
     out = ROOT / "data" / "out"
     out.mkdir(parents=True, exist_ok=True)
@@ -79,9 +84,82 @@ def _publish(args: argparse.Namespace) -> None:
     from newsletter_brief.db.store import Store
     from newsletter_brief.publish.feed import write_public_feed
 
+    import json
+
+    from newsletter_brief.brief.build import load_good_reads
+    from newsletter_brief.brief.goodreads import AUTOMATIC, RETENTION_DAYS, get_mode
+    from newsletter_brief.publish import sign
+
+    store = Store()
+    days = args.days or (RETENTION_DAYS if get_mode(store) == AUTOMATIC else 30)  # automatic mode keeps nothing older than a week
     out = ROOT / "data" / "out" / "public"
-    n = write_public_feed(load_items(Store(), args.feed, args.days), out, args.site)
-    print(f"{n} items marked 'Publish on my site' written to {out.relative_to(ROOT)} (feed.json, feed.xml). Nothing was uploaded.")
+    old_count = None
+    if (out / "good-reads.json").exists():
+        try:
+            old_count = json.loads((out / "good-reads.json").read_text(encoding="utf-8")).get("_count")
+        except (ValueError, OSError):
+            pass
+    n = write_public_feed(load_items(store, args.feed, days), out, args.site, shelf=load_good_reads(store))
+    new_count = json.loads((out / "good-reads.json").read_text(encoding="utf-8"))["_count"]
+    print(f"{n} daily items and {new_count} good reads written to {out.relative_to(ROOT)}. Nothing was uploaded.")
+    if old_count and new_count < old_count / 2:
+        print(f"WARNING: good reads dropped from {old_count} to {new_count}. Check before you upload.")
+    if (sign.KEY_DIR / sign.PRIVATE).exists():
+        for name in ("feed.json", "feed.xml", "good-reads.json", "good-reads.xml"):
+            sign.sign_file(out / name)
+        print("signed all four files (each has a .sig next to it)")
+    else:
+        print("NOT SIGNED: run `nb keys init` first. The website must not accept unsigned files.")
+
+
+def _goodreads(args: argparse.Namespace) -> None:
+    from newsletter_brief.brief.build import load_good_reads
+    from newsletter_brief.daily import url_key
+    from newsletter_brief.db.store import Store
+
+    store = Store()
+    if args.action == "list":
+        rows = load_good_reads(store)
+        for i in rows:
+            print(f"{i.good_read_added[:10]}  [{i.good_read_origin:5}] {i.title[:70]}\n            {i.url_key}  {i.url}")
+        print(f"{len(rows)} good reads")
+        return
+    key = url_key(args.target) if args.target.startswith("http") else args.target  # a url or the url_key shown by `list`
+    if not store.db.execute("SELECT 1 FROM items WHERE url_key = ?", (key,)).fetchone():
+        raise SystemExit(f"no stored article with key {key}. Use the url_key from `nb goodreads list` or the article's URL.")
+    store.set_good_read(key, "in" if args.action == "add" else "out", "you")
+    print(f"{'added to' if args.action == 'add' else 'removed from'} Good reads: {key}")
+
+
+def _mode(args: argparse.Namespace) -> None:
+    from newsletter_brief.brief.goodreads import get_mode, set_mode
+    from newsletter_brief.db.store import Store
+
+    store = Store()
+    if args.mode == "status":
+        print(f"mode: {get_mode(store)}")
+        return
+    ok, message = set_mode(store, args.mode, force=args.force)
+    print(message)
+    if not ok:
+        raise SystemExit(1)
+
+
+def _purge(args: argparse.Namespace) -> None:
+    from newsletter_brief.brief.goodreads import RETENTION_DAYS
+    from newsletter_brief.db.store import Store
+
+    n = Store().purge_items(args.days or RETENTION_DAYS, dry_run=args.dry_run)
+    print(f"{'would delete' if args.dry_run else 'deleted'} {n} items stored more than {args.days or RETENTION_DAYS} days ago "
+          "(the shelf and items you rated are kept; seen URLs are remembered, so nothing is re-triaged)")
+
+
+def _keys(args: argparse.Namespace) -> None:
+    from newsletter_brief.publish import sign
+
+    folder = sign.generate_keys()
+    print(f"keys written to {folder}. Keep private.pem secret and backed up outside the repo; the website needs only public.raw.b64:")
+    print((folder / sign.PUBLIC_RAW).read_text(encoding="ascii").strip())
 
 
 def _allow(args: argparse.Namespace) -> None:
@@ -111,6 +189,7 @@ def main() -> None:
     daily.add_argument("--days", type=int, default=3, help="only entries from the last N days")
     daily.add_argument("--cap", type=int, default=5, help="max new entries per source per run")
     daily.add_argument("--max-docs", type=int, default=60, help="max documents per run")
+    daily.add_argument("--archive", type=int, default=1, help="old posts to resurface per run from blogs silent for 90+ days (0 = none)")
     daily.add_argument("--refresh", action="store_true", help="re-triage items already seen in the window (after a prompt change)")
     daily.set_defaults(func=_daily)
 
@@ -124,11 +203,30 @@ def main() -> None:
     brief.add_argument("--publish-controls", action="store_true", help="show the 'Publish on my site' and Tag boxes (hidden during the rating phase)")
     brief.set_defaults(func=_brief)
 
-    publish = sub.add_parser("publish", help="write the public feed files (only items you marked 'Publish on my site'); uploads nothing")
+    publish = sub.add_parser("publish", help="write and sign the public files (daily items you marked public, plus Good reads); uploads nothing")
     publish.add_argument("--feed", default="engineering")
-    publish.add_argument("--days", type=int, default=30)
+    publish.add_argument("--days", type=int, default=0, help="daily window; default 30, or 7 in automatic mode")
     publish.add_argument("--site", default="https://www.vineetganti.com")
     publish.set_defaults(func=_publish)
+
+    gr = sub.add_parser("goodreads", help="the Good reads shelf: list it, add an article, or remove one (a removal is a veto the model respects)")
+    gr.add_argument("action", choices=["list", "add", "remove"])
+    gr.add_argument("target", nargs="?", default="", help="the article's url_key (shown by list) or its URL")
+    gr.set_defaults(func=_goodreads)
+
+    mode = sub.add_parser("mode", help="manual (you rate) or automatic (model adds good reads, items older than 7 days are deleted)")
+    mode.add_argument("mode", choices=["status", "manual", "automatic"])
+    mode.add_argument("--force", action="store_true", help="switch to automatic although the nb eval gates are not met")
+    mode.set_defaults(func=_mode)
+
+    purge = sub.add_parser("purge", help="delete stored items past retention (the shelf and your rated items are kept)")
+    purge.add_argument("--days", type=int, default=0, help="default 7")
+    purge.add_argument("--dry-run", action="store_true", help="count only, delete nothing")
+    purge.set_defaults(func=_purge)
+
+    keys = sub.add_parser("keys", help="create the signing key pair for the public files (refuses to overwrite an existing key)")
+    keys.add_argument("action", choices=["init"])
+    keys.set_defaults(func=_keys)
 
     allow = sub.add_parser("allow", help="list/add/remove allowlisted senders")
     allow.add_argument("action", choices=["list", "add", "remove"])

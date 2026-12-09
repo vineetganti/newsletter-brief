@@ -23,6 +23,8 @@ ENGINEERING_SECTIONS: dict[str, str] = {
     "bigtech": "Big tech engineering",
     "infra": "Infrastructure and developer platforms",
     "product": "Product and startup engineering",
+    "india": "Indian scale engineering",
+    "archive": "From the archive: older reads from dormant blogs",  # filled by daily.py, never by a source's own section
 }
 
 
@@ -38,14 +40,16 @@ class Source:
     active: bool = True
     full_text_in_feed: bool | None = None
     note: str = ""
-    include: tuple[str, ...] = ()  # kind "sitemap": URL path prefixes worth reading; "{year}" means this and last year
+    include: tuple[str, ...] = ()  # kind "sitemap" or "page": URL path prefixes worth reading; "{year}" means this and last year
+    depth: int = 0  # kind "page": exact number of path segments of an article URL (0 = any); category pages sit at other depths
 
 
 def _engineering() -> list[Source]:
     data = json.loads((Path(__file__).with_name("engineering_feeds.json")).read_text(encoding="utf-8"))
     return [
         Source(id=d["id"], name=d["name"], feed="engineering", kind=d["kind"], url=d["url"], section=d["section"],
-               status=d["status"], active=d.get("active", True), full_text_in_feed=d.get("full_text_in_feed"), note=d.get("note", ""))
+               status=d["status"], active=d.get("active", True), full_text_in_feed=d.get("full_text_in_feed"), note=d.get("note", ""),
+               include=tuple(d.get("include", ())), depth=d.get("depth", 0))
         for d in data
     ]
 
@@ -104,6 +108,8 @@ _SCIENCE: list[tuple[str, str, str, str, str, str]] = [
     ("quanta", "Quanta Magazine", "quantum", "https://www.quantamagazine.org/feed/", "verified", "physics and computer science journalism"),
     ("nature-npj-qi", "npj Quantum Information", "quantum", "https://www.nature.com/npjqi.rss", "verified", "RSS 1.0; open access journal"),
     ("nature-physics", "Nature Physics", "quantum", "https://www.nature.com/nphys.rss", "verified", "RSS 1.0; abstracts only, mostly paywalled"),
+    ("google-quantum-ai", "Google Quantum AI blog", "quantum", "https://blog.google/innovation-and-ai/models-and-research/quantum-computing/rss/", "verified", "found 2026-11-06; the old quantumai.google guess was a 404"),
+    ("space-com", "Space.com", "space", "https://www.space.com/feeds.xml", "verified", "general space news, 50 entries; popular press, not a primary source"),
     ("quantum-journal", "Quantum (journal)", "quantum", "https://quantum-journal.org/feed/", "verified", "open access, 30 entries"),
     ("quantum-frontiers", "Quantum Frontiers (Caltech IQIM)", "quantum", "https://quantumfrontiers.com/feed/", "verified", "researcher blog"),
     ("scott-aaronson", "Shtetl-Optimized (Scott Aaronson)", "quantum", "https://scottaaronson.blog/?feed=rss2", "verified", "researcher blog; opinionated"),
@@ -125,18 +131,26 @@ _SCIENCE: list[tuple[str, str, str, str, str, str]] = [
     ("asml-news", "ASML news", "litho", "https://www.asml.com/en/news/rss", "no_feed", "404 at the guessed address; real feed not found"),
     ("imec-news", "imec news", "litho", "https://www.imec-int.com/en/rss.xml", "no_feed", "404 at the guessed address; real feed not found"),
     ("spie-news", "SPIE newsroom", "litho", "https://spie.org/news/rss", "no_feed", "returned malformed HTML, not a feed"),
-    ("bps-digest", "BPS Research Digest", "psychology", "https://www.bps.org.uk/research-digest/feed", "no_feed", "404 at the guessed address"),
     ("apa-news", "APA press releases", "psychology", "https://www.apa.org/news/press/releases/feed", "no_feed", "returned an HTML page, not a feed"),
     ("mit-ocw", "MIT OpenCourseWare", "ocw", "https://ocw.mit.edu/", "no_feed", "old feed address 404s, the pheedo address no longer resolves, the site publishes no feed; courses are static, so a page or sitemap poll would be needed (unverified)"),
-    ("ibm-quantum", "IBM Quantum blog", "quantum", "https://www.ibm.com/quantum/blog/rss", "no_feed", "404 at the guessed address; blog page exists"),
-    ("google-quantum-ai", "Google Quantum AI blog", "quantum", "https://quantumai.google/blog/rss.xml", "no_feed", "404 at the guessed address"),
     ("microsoft-quantum", "Microsoft Azure Quantum blog", "quantum", "https://azure.microsoft.com/en-us/blog/quantum/feed/", "verified", "dormant: newest entry 2026-06-02"),
     ("qiskit-medium", "Qiskit blog (Medium)", "quantum", "https://medium.com/feed/qiskit", "verified", "dormant: newest entry 2024-01-25, the blog moved"),
 ]
 
 
+# Science sources with no feed, read by polling the listing page (sources/pagepoll.py). Probed 2026-11-06.
+SCIENCE_PAGES: list[Source] = [
+    Source("ibm-quantum", "IBM Quantum blog", "science", "page", "https://www.ibm.com/quantum/blog", "quantum", "candidate",
+           include=("/quantum/blog/",), depth=3, note="no feed; articles are /quantum/blog/<slug>"),
+    Source("bps-digest", "BPS Research Digest", "science", "page", "https://www.bps.org.uk/research-digest", "psychology", "candidate",
+           include=("/research-digest/",), depth=2, note="no feed; articles are /research-digest/<slug>"),
+    Source("tsmc-news", "TSMC press room", "science", "page", "https://pr.tsmc.com/english/latest-news", "litho", "candidate",
+           include=("/english/news/",), depth=3, note="no feed (/rss 404); articles are /english/news/<number>; 11 links live 2026-11-11"),
+]
+
+
 def _science() -> list[Source]:
-    return [Source(id=i, name=n, feed="science", kind="rss" if s != "no_feed" else "none", url=u, section=t, status=s,
+    return SCIENCE_PAGES + [Source(id=i, name=n, feed="science", kind="rss" if s != "no_feed" else "none", url=u, section=t, status=s,
                    active=i not in ("microsoft-quantum", "qiskit-medium"), note=note)
             for i, n, t, u, s, note in _SCIENCE]
 
@@ -154,6 +168,8 @@ AEROSPACE_DEFENCE: list[Source] = [
     Source("flightglobal", "FlightGlobal", _AERO, "rss", "https://www.flightglobal.com/rss", "news", "verified", note="partly paywalled; the paywall rule skips those"),
     Source("nasa-aeronautics", "NASA aeronautics", _AERO, "rss", "https://www.nasa.gov/aeronautics/feed/", "research", "verified"),
     Source("airbus", "Airbus", _AERO, "rss", "https://www.airbus.com/en/rss.xml", "industry", "verified", note="low volume (1 in 30 days)"),
+    Source("space-india", "Space India", _AERO, "rss", "https://space-india.com/feed/", "news", "verified", note="Indian space sector news; found 2026-11-06"),
+    Source("bharat-shakti", "Bharat Shakti", _AERO, "rss", "https://bharatshakti.in/feed/", "news", "verified", note="Indian defence news; found 2026-11-06"),
     Source("lockheed", "Lockheed Martin news", _AERO, "sitemap", "https://www.lockheedmartin.com/sitemap-en-us.xml", "industry", "candidate",
            include=("/en-us/news/",), note="2,117 URLs, all with lastmod"),
     Source("boeing", "Boeing features", _AERO, "sitemap", "https://www.boeing.com/sitemap.xml", "industry", "candidate",

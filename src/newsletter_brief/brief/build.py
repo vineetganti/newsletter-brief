@@ -18,14 +18,16 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from urllib.parse import urlsplit
 
-from newsletter_brief.daily import CONFIDENCE_RANK, Report
+from newsletter_brief.daily import ARCHIVE_SECTION, CONFIDENCE_RANK, Report
 from newsletter_brief.db.store import Store
 from newsletter_brief.sources.registry import ENGINEERING_SECTIONS, FEEDS, SOURCES
 
+GOOD_READS = "Good reads"  # the permanent shelf: the best learning posts, chosen by the user (or by the model, then vetoable)
 HIGHLIGHTS = "Breakthroughs and open source"
 TOP = "Top picks: LLM internals, distributed systems, core engineering, AI"
 LOW_PRIORITY = "Product announcements and vendor news (low priority)"
 OTHER = "Other"
+ARCHIVE = ARCHIVE_SECTION  # old posts resurfaced from dormant blogs
 CORE_CATEGORIES = {"llm_internals", "distributed_systems", "core_engineering", "ai_research"}  # the user's top-tier learning areas
 ARROW = {1: "SKIP", 2: "MEH", 3: "GOOD", 4: "GREAT", 5: "TOP LEARNING"}  # the reader's rating, as shown in the digest
 HIGHLIGHT_MIN_RELEVANCE = 3  # a flagged item below this stays in its normal section (still badged)
@@ -59,6 +61,9 @@ class DigestItem:
     rating: int = 0  # the reader's 1 to 5 rating, 0 = unrated
     unverified: list[str] = field(default_factory=list)
     duplicate_of: str | None = None
+    good_read: bool = False  # on the shelf
+    good_read_origin: str = ""  # "you" or "model"
+    good_read_added: str = ""  # local time it joined the shelf
 
 
 STOP = set("this that with from have has had were was are for and the its their into over about which also than then them they will would "
@@ -86,30 +91,42 @@ def same_story(a: "DigestItem", b: "DigestItem") -> bool:
     return len(shared) >= 6 and len(shared) / max(1, len(wa | wb)) >= 0.45
 
 
+def _digest_item(r: dict, labels: dict, names: dict, shelf: dict) -> DigestItem:
+    lab = labels.get(r["url_key"], {})
+    on = shelf.get(r["url_key"], {})
+    return DigestItem(
+        doc_id=r["doc_id"], source_id=r["source_id"], source_name=names.get(r["source_id"], r["source_id"]), section=r["section"],
+        title=r["title"], url=r["url"], published=datetime.fromisoformat(r["published"]) if r["published"] else None,
+        relevance=r["relevance"], type=r["type"], summary=r["summary"], why=r["why"], topics=json.loads(r["topics"] or "[]"),
+        confidence=r["confidence"], unverified=json.loads(r["unverified_numbers"] or "[]"),
+        is_promotional=bool(r["is_promotional"]) and not lab.get("not_vendor"),  # user label overrides the model
+        breakthrough=bool(r["breakthrough"]), open_source=bool(r["open_source"]), highlight_note=r["highlight_note"] or "",
+        category=r["category"] or "", url_key=r["url_key"], decision=lab.get("decision", ""), top_learning=bool(lab.get("top_learning")),
+        publish=bool(lab.get("publish")), tag=lab.get("tag", ""), rating=int(lab.get("rating") or 0),
+        good_read=on.get("state") == "in", good_read_origin=on.get("origin", "") if on.get("state") == "in" else "",
+        good_read_added=on.get("added_at", "") if on.get("state") == "in" else "",
+    )
+
+
 def load_items(store: Store, feed: str, days: int, now: datetime | None = None) -> list[DigestItem]:
     now = now or datetime.now(timezone.utc)
     names = {s.id: s.name for s in SOURCES}
     since = (now - timedelta(days=days)).isoformat()
-    labels = store.labels()
-    items = []
-    for r in store.items(feed, since):
-        lab = labels.get(r["url_key"], {})
-        items.append(DigestItem(
-            doc_id=r["doc_id"], source_id=r["source_id"], source_name=names.get(r["source_id"], r["source_id"]), section=r["section"],
-            title=r["title"], url=r["url"], published=datetime.fromisoformat(r["published"]) if r["published"] else None,
-            relevance=r["relevance"], type=r["type"], summary=r["summary"], why=r["why"], topics=json.loads(r["topics"] or "[]"),
-            confidence=r["confidence"], unverified=json.loads(r["unverified_numbers"] or "[]"),
-            is_promotional=bool(r["is_promotional"]) and not lab.get("not_vendor"),  # user label overrides the model
-            breakthrough=bool(r["breakthrough"]), open_source=bool(r["open_source"]), highlight_note=r["highlight_note"] or "",
-            category=r["category"] or "", url_key=r["url_key"], decision=lab.get("decision", ""), top_learning=bool(lab.get("top_learning")),
-            publish=bool(lab.get("publish")), tag=lab.get("tag", ""), rating=int(lab.get("rating") or 0),
-        ))
+    labels, shelf = store.labels(), store.good_read_states()
+    items = [_digest_item(r, labels, names, shelf) for r in store.items(feed, since)]
     for i, it in enumerate(items):  # oldest first, so the earlier item is the original
         for other in items[:i]:
             if other.duplicate_of is None and same_story(other, it):
                 it.duplicate_of = other.doc_id  # lexical checks only; embedding-based dedupe is not built yet
                 break
     return items
+
+
+def load_good_reads(store: Store) -> list[DigestItem]:
+    """The whole shelf, newest first, however old the articles are (the digest window does not apply to it)."""
+    names = {s.id: s.name for s in SOURCES}
+    labels, shelf = store.labels(), store.good_read_states()
+    return [_digest_item(r, labels, names, shelf) for r in store.good_reads()]
 
 
 def ranked(items: list[DigestItem]) -> list[DigestItem]:
@@ -130,9 +147,11 @@ def buckets(items: list[DigestItem]) -> tuple[list[tuple[str, list[DigestItem]]]
         if rows:
             out.append((label, rows))
 
+    take(GOOD_READS, lambda i: i.good_read, visible)  # first, so a good read is never repeated in another bucket
     regular = [i for i in visible if not i.is_promotional]
-    take(HIGHLIGHTS, lambda i: (i.breakthrough or i.open_source) and i.relevance >= HIGHLIGHT_MIN_RELEVANCE, regular)
-    take(TOP, lambda i: i.top_learning or (i.category in CORE_CATEGORIES and i.relevance >= 3), regular)
+    current = [i for i in regular if i.section != ARCHIVE or i.top_learning]  # archive picks stay in their own section unless the user promotes one
+    take(HIGHLIGHTS, lambda i: (i.breakthrough or i.open_source) and i.relevance >= HIGHLIGHT_MIN_RELEVANCE, current)
+    take(TOP, lambda i: i.top_learning or (i.category in CORE_CATEGORIES and i.relevance >= 3), current)
     for key, label in ENGINEERING_SECTIONS.items():
         take(label, lambda i, key=key: i.section == key, regular)
     take(OTHER, lambda i: True, regular)
@@ -141,9 +160,10 @@ def buckets(items: list[DigestItem]) -> tuple[list[tuple[str, list[DigestItem]]]
 
 
 def _line(it: DigestItem) -> str:
-    day = it.published.strftime("%b %d") if it.published else "date unknown"
+    day = (it.published.strftime("%b %Y" if it.section == ARCHIVE else "%b %d") if it.published else "date unknown")  # an old post needs its year
     badges = "".join(f"`{b}` " for b, on in (("TOP LEARNING", it.top_learning), ("BREAKTHROUGH", it.breakthrough),
                                               ("OPEN SOURCE", it.open_source), ("APPROVED", it.decision == "approve")) if on)
+    badges += f"`GOOD READ ({it.good_read_origin})` " if it.good_read and it.good_read_origin else ""
     badges += f"`YOU: {ARROW.get(it.rating, str(it.rating) + '/5')}` " if it.rating else ""
     flags = []
     if it.unverified:

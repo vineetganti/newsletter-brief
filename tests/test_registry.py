@@ -18,5 +18,5 @@ def test_usable_only_excludes_dormant_failed_and_planned():
     usable = {s.id for s in by_feed("engineering", usable_only=True)}
     assert "netflix" in usable and "meta-eng" in usable
     assert not usable & {"dropbox", "slack", "lyft", "instacart"}  # dormant: nothing in 30 days
-    assert not usable & {"anthropic", "uber", "doordash"}  # no usable feed
+    assert not usable & {"doordash", "x-blog"}  # blocked: no usable feed
     assert all(s.status != "planned" for s in by_feed("regulation", usable_only=True))
